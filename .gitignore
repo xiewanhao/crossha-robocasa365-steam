@@ -1,0 +1,14 @@
+.venv/
+.deployment/
+.install.log
+upstream/
+runs/
+__pycache__/
+.DS_Store
+.env
+.env.*
+*.pt
+*.pth
+*.safetensors
+*.parquet
+MUJOCO_LOG.TXT

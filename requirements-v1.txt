@@ -1,0 +1,14 @@
+-r requirements.txt
+numpy<3
+scikit-learn>=1.4
+opencv-python>=4.8
+mujoco>=3.3
+pyarrow>=16
+torchvision
+timm
+kornia
+iopath
+hydra-core
+huggingface-hub
+tqdm
+gdown
