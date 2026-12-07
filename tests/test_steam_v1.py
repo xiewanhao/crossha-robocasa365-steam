@@ -106,6 +106,19 @@ class SteamTests(unittest.TestCase):
         torch.testing.assert_close(block[0, -1, :3], torch.tensor([.1, 0., .06]))
         torch.testing.assert_close(block[0, -1, 6:9], torch.zeros(3), atol=1e-6, rtol=0.)
 
+    def test_off_center_vegetable_contact_keeps_the_ordinary_grasp(self):
+        history = torch.zeros(1, 8, 16)
+        history[0, -1, 7:10] = torch.tensor([.1, 0., .1])
+        history[0, -1, 13] = 1.
+        history[0, -1, 14:16] = torch.tensor([.04, -.04])
+        pose = torch.eye(4)[None, None].repeat(1, 2, 1, 1)
+        fields = {"contact": (torch.tensor([[.1, 0., .02]]), None),
+                  "goal_point": (torch.tensor([[.5, .3, .15]]), None)}
+        block, _ = reference_trajectory("place_in_microwave", torch.zeros(1), fields, pose,
+                                        torch.tensor([[0, 0, 1]]), history, rim_grasp=False)
+        torch.testing.assert_close(block[0, -1, :3], torch.tensor([.1, 0., .02]))
+        torch.testing.assert_close(block[0, -1, 6:9], torch.zeros(3))
+
     def test_bowl_placement_checks_the_catch_volume_below_the_release_point(self):
         bowl=SimpleNamespace(proposal="bowl:receptacle",
                              points=np.array([[-.07,-.07,.91],[.07,.07,.98],[-.07,.07,.98],[.07,-.07,.91]]))
