@@ -190,7 +190,8 @@ def to_base(x, trans, *, direction=False):
     return value if direction else value+trans[:,:3,3]
 
 
-def reference_trajectory(skill, invocation_target, fields, poses, bindings, history):
+def reference_trajectory(skill, invocation_target, fields, poses, bindings, history, *, holding=None, lift_height=None,
+                         rim_retry_angle=None):
     spec=SKILLS[skill]
     tcp=history[:,-1,7:10]
     batch=torch.arange(len(tcp),device=tcp.device)
@@ -230,23 +231,68 @@ def reference_trajectory(skill, invocation_target, fields, poses, bindings, hist
         end=p+physical["axis"]*scale
         approach=p-.03*physical["axis"]
         near=(torch.linalg.vector_norm(approach-tcp,dim=-1,keepdim=True)<.025)
-        path=tcp[:,None]+t*(torch.where(near,end,approach)-tcp)[:,None]
+        delta=torch.where(near,end,approach)-tcp
+        delta=delta*(.09/delta.norm(dim=-1,keepdim=True).clamp_min(.09))
+        path=tcp[:,None]+t*delta[:,None]
         grip=grip-1
     else:
-        closed=history[:,-1,14:16].abs().sum(-1,keepdim=True)<.035
+        closed=(history[:,-1,14:16].abs().sum(-1,keepdim=True)<.035 if holding is None
+                else holding.reshape(-1,1))
         vertical=p.new_tensor([0.,0.,1.])
+        item=poses[batch,bindings[:,ROLES.index("object")],:3,3]
         goal=physical["goal_point"]+spec.release_height*vertical
-        pregrasp=p+.08*vertical
+        if holding is not None:
+            offset=tcp-item
+            goal=goal+torch.where(closed,offset,0.)
+        # For a rim contact, close the jaws across the radial direction.
+        # Either sign of the jaw axis gives the same pinch.
+        radial=p[:,:2]-item[:,:2]
+        rim=radial.norm(dim=-1,keepdim=True)>.035
+        if rim_retry_angle is not None:
+            turn=rim_retry_angle.reshape(-1,1)
+            radial=torch.cat((radial[:,:1]*turn.cos()-radial[:,1:2]*turn.sin(),
+                              radial[:,:1]*turn.sin()+radial[:,1:2]*turn.cos()),dim=-1)
+            p=torch.cat((item[:,:2]+radial,p[:,2:3]+.005),dim=-1)
+        orientation=F.normalize(history[:,-1,10:14],dim=-1)
+        x,y,z,w=orientation.unbind(-1)
+        jaw=torch.stack((1.-2.*(y*y+z*z),2.*(x*y+w*z)),-1)
+        dot=(jaw*radial).sum(-1,keepdim=True)
+        radial=torch.where(dot>=0.,radial,-radial)
+        yaw=torch.atan2(radial[:,1:2],radial[:,:1])
+        # A top-down wrist with this jaw yaw is a half-turn about a
+        # horizontal axis. Compose its quaternion with the current inverse.
+        desired_axis=torch.cat(((yaw/2.).cos(),(yaw/2.).sin(),torch.zeros_like(yaw)),-1)
+        xyz=orientation[:,:3]
+        relative=orientation[:,3:4]*desired_axis-torch.cross(desired_axis,xyz,dim=-1)
+        scalar=(desired_axis*xyz).sum(-1,keepdim=True)
+        relative=torch.where(scalar>=0.,relative,-relative)
+        angle=2.*torch.atan2(relative.norm(dim=-1,keepdim=True),scalar.abs())
+        active=rim & ~closed
+        rotation=torch.where(active,F.normalize(relative,dim=-1)*angle.clamp_max(.4),0.)
+        pregrasp=p+torch.where(rim,.13,.08)*vertical
         horizontal=(tcp[:,:2]-p[:,:2]).norm(dim=-1,keepdim=True)
-        approach=torch.where(horizontal<.035,p,pregrasp)
-        tool_near=(tcp-p).norm(dim=-1,keepdim=True)<.025
+        aligned=(angle<.12) | ~active
+        rim_xy_tolerance=torch.where(tcp[:,2:3]<pregrasp[:,2:3]-.03,.025,.012)
+        approach=torch.where((horizontal<torch.where(rim,rim_xy_tolerance,.035)) & aligned,p,pregrasp)
+        if rim_retry_angle is not None:
+            clear=(tcp[:,2:3]<p[:,2:3]+.07) & (horizontal>.035)
+            retreat=torch.cat((tcp[:,:2],pregrasp[:,2:3]),dim=-1)
+            approach=torch.where(clear,retreat,approach)
+        tool_near=((tcp-p).norm(dim=-1,keepdim=True)<torch.where(rim,.012,.025)) & aligned
         over_goal=(tcp[:,:2]-goal[:,:2]).norm(dim=-1,keepdim=True)<.045
-        clearance=torch.maximum(torch.maximum(tcp[:,2:3],goal[:,2:3]+.07),p[:,2:3]+.08)
+        min_height=p[:,2:3]+.08 if lift_height is None else lift_height.reshape(-1,1)
+        clearance=torch.maximum(torch.maximum(tcp[:,2:3],goal[:,2:3]+.07),min_height)
         transfer=torch.cat((goal[:,:2],clearance),-1)
         lift=torch.cat((tcp[:,:2],clearance),-1)
         carry=torch.where(over_goal,goal,torch.where(tcp[:,2:3]>=clearance-.015,transfer,lift))
+        if lift_height is not None:
+            carry=torch.where(tcp[:,2:3]<min_height-.012,lift,carry)
         end=torch.where(closed,carry,approach)
-        path=tcp[:,None]+t*(end-tcp)[:,None]
+        # A 16-step chunk can approach a distant waypoint over several
+        # observations. Its endpoint must stay within the tracking envelope.
+        delta=end-tcp
+        delta=delta*(.09/delta.norm(dim=-1,keepdim=True).clamp_min(.09))
+        path=tcp[:,None]+t*delta[:,None]
         release=(tcp-goal).norm(dim=-1,keepdim=True)<.022
         grip=torch.where((closed & ~release) | (~closed & tool_near),grip+1,grip-1)
     return torch.cat((path,path-tcp[:,None],rotation[:,None]*t,grip[:,None].expand(-1,HORIZON,-1)),-1),desired

@@ -1,6 +1,7 @@
 """Staged teacher-forced training, validation, checkpointing and restart."""
 import argparse
 import hashlib
+import inspect
 import json
 from pathlib import Path
 import torch
@@ -21,6 +22,15 @@ def trainable(model,stage):
     for name,p in model.named_parameters():
         p.requires_grad_(any(name==prefix or name.startswith(prefix+".") for prefix in STAGES[stage]))
     return [p for p in model.parameters() if p.requires_grad]
+
+
+def native_action_error(raw,label):
+    continuous=[0,1,2,3,5,6,7,8,9,10]
+    discrete=[4,11]
+    motion=(raw[...,continuous].tanh()-label[...,continuous]).abs().mean(-1)
+    commands=F.binary_cross_entropy_with_logits(raw[...,discrete],
+                                               (label[...,discrete]>=.5).float(),reduction="none").mean(-1)
+    return motion+commands
 
 
 def loss_for(model,stage,b,skill,space):
@@ -60,42 +70,53 @@ def loss_for(model,stage,b,skill,space):
         gain_target=((corrupted-y).abs()-(corrected.detach()-y).abs()).clamp_min(0)
         return ((corrected-y).abs().mean()+.25*(gain-gain_target).abs().mean())/spec.repair_limit
     use_truth=(torch.arange(len(tokens),device=tokens.device)%2==0)[:,None]
+    if space=="robocasa_normalized" and not model.training:
+        use_truth=torch.zeros_like(use_truth)
     field={k:(torch.where(use_truth,truth[k],v[0].detach()),v[1]) for k,v in estimate.items()}
     ref,_=reference_trajectory(skill,b["targets"][:,0],field,b["poses"],b["bindings"],b["history"])
-    if "reference_known" in b:
+    if space=="panda_cartesian_m" and "reference_known" in b:
         ref=torch.where(b["reference_known"][:,None,None],b["reference"],ref)
-    raw=model.actions(ref,body,tokens,b["bindings"],skill,b["history"][:,-1,7:10])
+    tcp=b["history"][:,-1,7:10]
+    raw=model.actions(ref,body,tokens,b["bindings"],skill,tcp)
     label=b["action"]
     mask=b["action_mask"]
     if not mask.any():
         raise ValueError("An action training batch needs at least one valid step")
     if space=="panda_cartesian_m":
         return F.l1_loss(raw[:,:,5:8][mask],label[:,:,5:8][mask]/.007)
-    active=[0,1,2,3,5,6,7,8,9,10]
-    discrete=[4,11]
-    continuous=(raw[:,:,active][mask].tanh()-label[:,:,active][mask]).abs().mean(-1)
-    binary=F.binary_cross_entropy_with_logits(raw[:,:,discrete][mask],
-                                              (label[:,:,discrete][mask]>=.5).float(),reduction="none").mean(-1)
-    if "reference_known" in b:
-        weights=torch.where(b["reference_known"],1.,.25)[:,None].expand_as(mask)[mask]
-        return ((continuous+binary)*weights).sum()/weights.sum()
-    return (continuous+binary).mean()
+    error=native_action_error(raw[mask],label[mask])
+    if not model.training:
+        return error.mean()
+    scripted=b.get("scripted_osc",torch.zeros(len(tokens),device=tokens.device,dtype=torch.bool))
+    paired=b.get("reference_known",torch.zeros_like(scripted))
+    plan_weight=torch.where(scripted,1.,.5)[:,None].expand_as(mask)[mask]
+    total=(error*plan_weight).sum()
+    weight=plan_weight.sum()
+    if paired.any():
+        teacher=model.actions(b["reference"][paired],body[paired],tokens[paired],b["bindings"][paired],skill,tcp[paired])
+        teacher_mask=mask[paired]
+        teacher_weight=torch.where(scripted[paired],1.,.25)[:,None].expand_as(teacher_mask)[teacher_mask]
+        total=total+(native_action_error(teacher[teacher_mask],label[paired][teacher_mask])*teacher_weight).sum()
+        weight=weight+teacher_weight.sum()
+    return total/weight
 
 
-def read_records(data):
+def read_records(data, *, allow_partial=False):
     records={}
     for split in ("train","val"):
         rows=[]
         for path in sorted((data/split).glob("*.npz")):
             e=load_episode(path)
             rows.append((path,e["meta"],len(e["points"])))
-        if not rows:
+        if not rows and not allow_partial:
             raise ValueError(f"No training shards at {data/split}")
         records[split]=rows
     if {m["layout"] for _,m,_ in records["train"]}&{m["layout"] for _,m,_ in records["val"]}:
         raise ValueError("Train and validation layouts overlap")
-    if {m["skill"] for _,m,_ in records["train"]}!={m["skill"] for _,m,_ in records["val"]}:
+    if not allow_partial and {m["skill"] for _,m,_ in records["train"]}!={m["skill"] for _,m,_ in records["val"]}:
         raise ValueError("Every skill needs train and validation episodes")
+    if not any(records.values()):
+        raise ValueError(f"No train or validation shards at {data}")
     return records
 
 
@@ -104,13 +125,15 @@ def run(args):
     root=args.out.resolve()
     root.mkdir(parents=True,exist_ok=True)
     records=read_records(args.data)
-    experts=read_records(args.expert_data) if getattr(args,"expert_data",None) is not None else None
+    experts=read_records(args.expert_data,allow_partial=True) if getattr(args,"expert_data",None) is not None else None
     action_records=records
     if experts is not None:
         # Keep the same spatial split across the two independent data sources.
         action_records={split:experts[split]+records[split] for split in ("train","val")}
         if {m["layout"] for _,m,_ in action_records["train"]}&{m["layout"] for _,m,_ in action_records["val"]}:
             raise ValueError("Demonstration and scripted expert layout splits overlap")
+        if {m["skill"] for _,m,_ in action_records["train"]}!={m["skill"] for _,m,_ in action_records["val"]}:
+            raise ValueError("Combined action data must cover every skill in both splits")
     spaces={m["action_space"] for group in action_records.values() for _,m,_ in group}
     if len(spaces)!=1:
         raise ValueError("Train a separate action head for each executor")
@@ -121,6 +144,20 @@ def run(args):
     meta=dict(backbone=str(source),width=args.width,ca1=not args.no_ca1,action_space=space,
               batch=args.batch,seed=args.seed,lr=args.lr,epochs=args.epochs,
               data={k:[(str(p.resolve()),p.stat().st_mtime_ns,p.stat().st_size) for p,_,_ in rows] for k,rows in records.items()})
+    initial=None
+    if getattr(args,"init_checkpoint",None) is not None:
+        with args.init_checkpoint.open("rb") as handle:
+            meta["init_checkpoint_sha256"]=hashlib.file_digest(handle,"sha256").hexdigest()
+            handle.seek(0)
+            initial=torch.load(handle,weights_only=True,map_location="cpu")
+        expected=(str(source),args.width,not args.no_ca1,space)
+        actual=tuple(initial[key] for key in ("backbone","width","ca1","action_space"))
+        if expected!=actual:
+            raise ValueError("The initial policy must use the same backbone, width, CA1 setting and action space")
+    if space=="robocasa_normalized":
+        meta["action_objective"]="planned_and_paired"
+        if args.epochs[tuple(STAGES).index("actions")]:
+            meta["reference_sha256"]=hashlib.sha256(inspect.getsource(reference_trajectory).encode()).hexdigest()
     if getattr(args,"steam_order",False):
         meta["stage_order"]=list(order)
     if experts is not None:
@@ -146,6 +183,12 @@ def run(args):
         torch.cuda.empty_cache()
     width=torch.load(next(iter(cache.values())),weights_only=True)["width"]
     model=Network(width,args.width,ca1=not args.no_ca1).to(args.device)
+    trained_stages=[]
+    if initial is not None:
+        if width!=initial["context_width"]:
+            raise ValueError("The initial policy and features have different context widths")
+        model.load_state_dict(initial["model"])
+        trained_stages=list(initial.get("trained_stages",()))
     train,valid=(Samples(records[k],cache) for k in ("train","val"))
     action_train,action_valid=(Samples(action_records[k],cache) for k in ("train","val")) if experts is not None else (train,valid)
     epoch_count=dict(zip(STAGES,args.epochs))
@@ -154,6 +197,8 @@ def run(args):
         checkpoint=root/f"{stage}.pt"
         if num_epochs==0 or (stage=="repair" and not any(SKILLS[k].repair_limit for k in train.groups)):
             continue
+        if stage not in trained_stages:
+            trained_stages.append(stage)
         last=root/f"{stage}.resume.pt"
         if checkpoint.exists():
             model.load_state_dict(torch.load(checkpoint,weights_only=True,map_location=args.device)["model"])
@@ -196,7 +241,8 @@ def run(args):
         model.load_state_dict(best_weights)
         atomic_torch(dict(model=best_weights,history=history),checkpoint)
     atomic_torch(dict(model=model.state_dict(),context_width=width,width=args.width,ca1=not args.no_ca1,
-                      action_space=space,skills=sorted(train.groups),backbone=str(source)),root/"policy.pt")
+                      action_space=space,skills=sorted(train.groups),backbone=str(source),
+                      trained_stages=trained_stages),root/"policy.pt")
 
 
 def main():
@@ -205,8 +251,10 @@ def main():
     cli.add_argument("--out",type=Path,required=True)
     cli.add_argument("--backbone",type=Path,required=True)
     cli.add_argument("--expert-data",type=Path)
+    cli.add_argument("--init-checkpoint",type=Path,help="Initialize the policy before fitting the requested heads")
     cli.add_argument("--device",default="cuda")
-    cli.add_argument("--epochs",type=int,nargs=4,default=[12,30,35,10])
+    cli.add_argument("--epochs",type=int,nargs=4,default=[12,30,35,10],
+                     metavar=("SELECTOR","FIELDS","ACTIONS","REPAIR"))
     cli.add_argument("--width",type=int,default=96)
     cli.add_argument("--batch",type=int,default=16)
     cli.add_argument("--lr",type=float,default=.0006)

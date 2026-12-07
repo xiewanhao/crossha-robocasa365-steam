@@ -7,8 +7,8 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .native import PROPRIO, raw_action_order, resolve_xml, restore_env_state
-from .steam_data import TASK
+from .native import PROPRIO, microwave_button_pose, raw_action_order, resolve_xml, restore_env_state, sim_arrays
+from .steam_data import BOWL_STEP, TASK, SubtaskAnnotationError
 
 
 def make_env(*, seed, split=None, size=512, render=False, episode=None, task=TASK):
@@ -31,6 +31,10 @@ def make_env(*, seed, split=None, size=512, render=False, episode=None, task=TAS
 
     options.update(robots="PandaOmron", controller_configs=load_composite_controller_config(robot="PandaOmron"),
                    camera_names=list(CAMERAS), has_renderer=False, ignore_done=True)
+    if not render:
+        # This robosuite backend frees the old simulation before a hard reset.
+        # Without either renderer enabled, it does not create a viewer.
+        options["renderer"] = "mujoco"
     if episode is not None:
         options["layout_and_style_ids"] = [(episode.meta["layout_id"], episode.meta["style_id"])]
     elif split == "target":
@@ -62,6 +66,27 @@ def reset_episode(env, episode, frame, assets=None):
     return env._get_observations(force_update=True)
 
 
+def reset_pa(env, episode, assets=None):
+    """Restore the first eligible post-placement state before the recorded bowl pickup."""
+    if episode.names is None:
+        reset_episode(env, episode, 0, assets)
+        episode.recover_labels(env)
+    annotated = episode.after_vegetable_place
+    _, pickup_end = episode.segment(BOWL_STEP, "pick")
+    observation = reset_episode(env, episode, annotated, assets)
+    world = SteamWorld(env)
+    for frame in range(annotated, pickup_end):
+        if frame != annotated:
+            restore_env_state(env, episode.states[frame])
+        state = world.status()
+        if (state["vegetable_in_bowl"] and not state["bowl_in_microwave"] and not state["turned_on"]
+                and world.microwave.is_open(env=env) and not world.grasped("bowl")):
+            if frame != annotated:
+                observation = reset_episode(env, episode, frame, assets)
+            return observation, frame, annotated
+    raise SubtaskAnnotationError(f"No eligible P-A start from frame {annotated} through bowl pickup: {episode.table}")
+
+
 def unit(vector):
     norm = np.linalg.norm(vector)
     if norm < 1e-8:
@@ -82,26 +107,46 @@ class SteamWorld:
 
     privileged_used = ("fixture_geometry", "object_poses", "grasp_contact", "termination")
 
-    def __init__(self, env):
+    def __init__(self, env, *, microwave=None):
         self.env = env
-        self.microwave=getattr(env,"microwave",None) or env.fxtr
+        self.microwave=microwave if microwave is not None else getattr(env,"microwave",None) or env.fxtr
 
     def door(self):
+        import mujoco
+
         model, data = self.env.sim.model, self.env.sim.data
         joint_name = self.microwave.door_joint_names[0]
         joint_id = model.joint_name2id(joint_name)
         low, high = model.jnt_range[joint_id]
         sign = -1. if abs(low) > abs(high) else 1.
-        handle = model.body_name2id(self.microwave.handle_name)
+        name = self.microwave.handle_name
+        geom = mujoco.mj_name2id(model._model, mujoco.mjtObj.mjOBJ_GEOM, name)
+        handle = data.geom_xpos[geom] if geom >= 0 else data.body_xpos[model.body_name2id(name)]
         return DoorState(data.xanchor[joint_id].copy(), sign * data.xaxis[joint_id].copy(),
                          float(sign * data.qpos[model.get_joint_qpos_addr(joint_name)]),
-                         data.body_xpos[handle].copy())
+                         handle.copy())
+
+    def handle_closing_axis(self):
+        import mujoco
+
+        model, data = self.env.sim.model, self.env.sim.data
+        geom = mujoco.mj_name2id(model._model,mujoco.mjtObj.mjOBJ_GEOM,self.microwave.handle_name)
+        up = np.array([0.,0.,1.])
+        if geom < 0:
+            return up
+        rotation=data.geom_xmat[geom].reshape(3,3)
+        if model.geom_type[geom]==mujoco.mjtGeom.mjGEOM_MESH:
+            mesh=model.geom_dataid[geom]
+            start=model.mesh_vertadr[mesh]
+            vertices=model.mesh_vert[start:start+model.mesh_vertnum[mesh]]
+            axis=rotation@np.linalg.svd(vertices-vertices.mean(0),full_matrices=False)[2][0]
+        else:
+            axis=rotation[:,np.argmax(model.geom_size[geom])]
+        across=np.cross(self.front(self.microwave),axis)
+        return unit(across) if np.linalg.norm(across)>1e-4 else up
 
     def button(self):
-        env = self.env
-        geom = env.sim.model.geom_name2id(self.microwave.naming_prefix + "start_button")
-        position = env.sim.data.geom_xpos[geom].copy()
-        return position, -self.front(self.microwave)
+        return microwave_button_pose(*sim_arrays(self.env.sim), self.microwave.name)
 
     @staticmethod
     def front(fixture):
@@ -124,20 +169,20 @@ class SteamWorld:
         body = self.env.obj_body_id[name]
         return data.body_xpos[body].copy(), data.body_xmat[body].reshape(3, 3).copy()
 
-    def placement(self, receiver):
+    def placement(self, receiver, *, item=None):
         if receiver == "bowl":
             point, _ = self.object_pose("bowl")
             lip=float(self.env.objects["bowl"].top_offset[2])
-            bottom=float(self.env.objects["vegetable"].bottom_offset[2])
+            bottom=float(self.env.objects[item or "vegetable"].bottom_offset[2])
             return point+np.array([0.,0.,lip-bottom+.012]),None
         if receiver != "microwave":
             raise ValueError(f"Unsupported receiver {receiver}")
         vertices = np.asarray(self.microwave.get_int_sites(all_points=True, relative=False)["tray"])
         point = vertices.mean(axis=0)
-        point[2] = vertices[:, 2].min()-float(self.env.objects["bowl"].bottom_offset[2])+.008
+        point[2] = vertices[:, 2].min()-float(self.env.objects[item or "bowl"].bottom_offset[2])+.008
         return point, self.front(self.microwave)
 
-    def grasp_point(self,item):
+    def grasp_point(self,item,*,direction=None,height_offset=0.):
         point, _ = self.object_pose(item)
         if item != "bowl":
             point[2] += .010
@@ -146,10 +191,10 @@ class SteamWorld:
         import mujoco
 
         bowl = self.env.objects[item]
-        direction = self.front(self.env.counter)
+        direction = self.front(self.env.counter) if direction is None else unit(direction)
         radius = float(bowl.horizontal_radius)
         top, bottom = float(bowl.top_offset[2]), float(bowl.bottom_offset[2])
-        point[2] += top - min(.027, .4 * (top - bottom))
+        point[2] += top - min(.027, .4 * (top - bottom)) + height_offset
         # The catalog radius describes the bounding box. Intersect the actual
         # collision wall from each side at the nominal Panda fingertip height.
         sim = self.env.sim

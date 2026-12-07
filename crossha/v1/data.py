@@ -40,7 +40,8 @@ def pack_frame(snapshot,inv,world_labels,actions,valid,reference=None):
                 reference_known=np.asarray(reference is not None))
 
 
-def write_episode(path,rows,*,skill,layout,instruction,space,source,progress=(),label_source=None):
+def write_episode(path,rows,*,skill,layout,instruction,space,source,progress=(),label_source=None,reference_source=None,
+                  field_convention=None):
     if not rows:
         raise ValueError("Episode contains no valid training windows")
     n=max(len(r["kinds"]) for r in rows)
@@ -49,8 +50,13 @@ def write_episode(path,rows,*,skill,layout,instruction,space,source,progress=(),
     packed={k:np.stack([np.pad(r[k],[(0,n-len(r[k]))]+[(0,0)]*(r[k].ndim-1)) for r in rows]) for k in keys}
     packed.update({k:np.stack([r[k] for r in rows]) for k in rows[0] if k not in keys})
     packed["visible"]=np.arange(n)[None]<count[:,None]
-    packed["meta"]=json.dumps(dict(skill=skill,layout=layout,instruction=instruction,action_space=space,source=source,
-                                   progress=list(progress),label_source=label_source))
+    meta=dict(skill=skill,layout=layout,instruction=instruction,action_space=space,source=source,
+              progress=list(progress),label_source=label_source)
+    if reference_source is not None:
+        meta["reference_source"]=reference_source
+    if field_convention is not None:
+        meta["field_convention"]=field_convention
+    packed["meta"]=json.dumps(meta)
     path.parent.mkdir(parents=True,exist_ok=True)
     temp=path.with_suffix(".tmp.npz")
     np.savez_compressed(temp,**packed)
@@ -124,6 +130,8 @@ class Samples(Dataset):
         fields={k:packet[k][i] for k in self.keys if k in packet}
         fields.setdefault("reference",torch.zeros(HORIZON,REF_WIDTH))
         fields.setdefault("reference_known",torch.tensor(False))
+        scripted=meta.get("reference_source")=="commanded_osc" or meta.get("label_source")=="scripted_osc"
+        fields["scripted_osc"]=torch.tensor(scripted)
         return fields|{"i1":packet["i1"][i],"i4":packet["i4"],"skill":meta["skill"]}
 
 
@@ -143,7 +151,7 @@ def collate(rows,device):
         dest[:len(t)]=t
         return dest
     out={k:torch.stack([r[k] for r in rows]) for k in ("i1","fields","history","action","action_mask","targets","bindings")}
-    for key in ("reference","reference_known"):
+    for key in ("reference","reference_known","scripted_osc"):
         if key in rows[0]:
             out[key]=torch.stack([r[key] for r in rows])
     for k in ("points","poses","kinds","visible"):

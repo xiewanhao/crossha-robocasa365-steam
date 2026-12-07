@@ -12,7 +12,7 @@ from .contracts import HORIZON, compile_call
 from .data import pack_frame, write_episode
 from .network import Backbone, Network
 from .observation import Camera, Observation, Perception, Snapshot, TrackedPart
-from .runtime import Policy
+from .runtime import Policy, checkpoint_has_trained_repair
 from .train import run
 
 
@@ -94,14 +94,16 @@ def main():
         if not any((args.data/"train").glob("*.npz")):
             prepare(args.data)
         run(args)
-    state=torch.load(args.out/"policy.pt",weights_only=True)
+    checkpoint_path=args.out/"policy.pt"
+    state=torch.load(checkpoint_path,weights_only=True)
     model=Network(state["context_width"],state["width"],ca1=state["ca1"])
     model.load_state_dict(state["model"])
     backbone=Backbone(args.backbone,"cpu")
     perception=Perception(CAPNet())
     backend=PlantBackend(ROOT/"runs"/"fixture_assets"/"fixtures"/"microwaves"/"Microwave064")
     try:
-        report=Policy(backbone,model,perception,state["action_space"]).run(
+        report=Policy(backbone,model,perception,state["action_space"],
+                      repair_enabled=checkpoint_has_trained_repair(state,checkpoint_path)).run(
             backend,"Close the microwave door.",allowed=state["skills"],max_blocks=2)
         report.update(action_space=state["action_space"],physics_seconds=backend.plant.d.time,
                       final_hinge_deg=float(-np.rad2deg(backend.plant.d.qpos[backend.plant.door])),

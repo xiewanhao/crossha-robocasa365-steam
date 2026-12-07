@@ -114,6 +114,18 @@ def metric_rows(logits, truth, poses, world, rng):
                        inlier_ratio=quality, passes_5deg_5cm=(angle <= 5. and translation <= 5.))
 
 
+def optimizer_checkpoint(parameters, optimizer):
+    return dict(parameters={name:p.detach().cpu().clone() for name,p in parameters.items()},
+                optimizer=optimizer.state_dict())
+
+
+def restore_optimizer(checkpoint, parameters, optimizer):
+    with torch.no_grad():
+        for name, tensor in checkpoint["parameters"].items():
+            parameters[name].copy_(tensor)
+    optimizer.load_state_dict(checkpoint["optimizer"])
+
+
 def fine_tune(args):
     if not json.loads((args.raw/"source.json").read_text())["path"].startswith("pretrain/"):
         raise ValueError("Use only the pretrain split for CAP-Net fitting and validation")
@@ -136,24 +148,49 @@ def fine_tune(args):
     optimizer = torch.optim.AdamW(params.values(), lr=args.lr)
     args.out.mkdir(parents=True, exist_ok=True)
     resume_file = args.out/"resume.pt"
+    partial_file = args.out/"partial.pt"
     start, best = 0, float("inf")
     configuration = dict(episodes={k:[t.name for t in v] for k,v in groups.items()}, roi=args.roi, points=args.points,
                          seed=args.seed, lr=args.lr, batch=args.batch, size=args.size, stride=args.stride,
-                         train_frames=args.train_frames,val_frames=args.val_frames,warmup_epochs=args.warmup_epochs)
+                         train_frames=args.train_frames,val_frames=args.val_frames,warmup_epochs=args.warmup_epochs,
+                         button_labels="collision_proxy", frame_order="shuffled_episode_quota")
     if resume_file.exists():
-        previous = torch.load(resume_file, weights_only=True, map_location=args.device)
+        previous = torch.load(resume_file, weights_only=True, map_location="cpu")
         if previous["configuration"] != configuration:
             raise ValueError("CAP-Net resume configuration changed, choose a new output directory")
-        with torch.no_grad():
-            for name, tensor in previous["parameters"].items():
-                params[name].copy_(tensor)
-        optimizer.load_state_dict(previous["optimizer"])
+        restore_optimizer(previous, params, optimizer)
         start, best = previous["epoch"], previous["best"]
+    progress = None
+    if partial_file.exists():
+        partial = torch.load(partial_file, weights_only=True, map_location="cpu")
+        if partial["configuration"] != configuration or partial["epoch"] > start:
+            raise ValueError("CAP-Net partial checkpoint is incompatible with the epoch checkpoint")
+        if partial["epoch"] == start:
+            restore_optimizer(partial, params, optimizer)
+            for name, gradient in partial["gradients"].items():
+                params[name].grad = gradient.to(params[name])
+            torch.set_rng_state(partial["torch_rng"])
+            if capnet.device.type == "cuda" and partial["cuda_rng"] is not None:
+                torch.cuda.set_rng_state(partial["cuda_rng"], device=capnet.device)
+            progress = partial["progress"]
     for epoch in range(start, args.epochs):
         rng = np.random.default_rng(args.seed + epoch)
         for group in optimizer.param_groups:
             group["lr"]=args.lr*min(1.,(epoch+1)/max(1,args.warmup_epochs))
-        training = run_frames(args, capnet, groups["train"], rng, args.train_frames, optimizer)
+
+        def save_progress(current):
+            checkpoint = optimizer_checkpoint(params, optimizer)
+            gradients = {name:p.grad.detach().cpu().clone() for name,p in params.items() if p.grad is not None}
+            cuda_rng = torch.cuda.get_rng_state(capnet.device) if capnet.device.type == "cuda" else None
+            checkpoint.update(epoch=epoch, configuration=configuration, progress=current,
+                              gradients=gradients, torch_rng=torch.get_rng_state(), cuda_rng=cuda_rng)
+            atomic_torch(checkpoint, partial_file)
+            print(json.dumps(dict(epoch=epoch+1, train_observations=len(current["losses"]),
+                                  train_episodes=current["episodes"], observation_budget=args.train_frames)), flush=True)
+
+        training = run_frames(args, capnet, groups["train"], rng, args.train_frames, optimizer,
+                              progress=progress, save_progress=save_progress)
+        progress = None
         validation = run_frames(args, capnet, groups["val"], np.random.default_rng(args.seed), args.val_frames)
         result = dict(epoch=epoch+1, train=training, val=validation)
         print(json.dumps(result), flush=True)
@@ -163,24 +200,40 @@ def fine_tune(args):
             best = validation["loss"]
             state.update({name:p.detach().cpu().clone() for name,p in params.items()})
             atomic_torch(dict(model_state_dict=state, epoch=epoch+1), args.out/"ckpt.pth")
-        atomic_torch(dict(parameters={name:p.detach().cpu() for name,p in params.items()}, optimizer=optimizer.state_dict(),
-                          epoch=epoch+1, best=best, configuration=configuration), resume_file)
+        checkpoint = optimizer_checkpoint(params, optimizer)
+        checkpoint.update(epoch=epoch+1, best=best, configuration=configuration)
+        atomic_torch(checkpoint, resume_file)
+        partial_file.unlink(missing_ok=True)
 
 
-def run_frames(args, capnet, tables, rng, budget, optimizer=None):
+def run_frames(args, capnet, tables, rng, budget, optimizer=None, *, progress=None, save_progress=None):
     assets = native_assets(args)
     losses, metrics = [], []
-    if optimizer is not None:
+    episode_count, first_position = 0, 0
+    order = rng.permutation(len(tables))
+    if progress is not None:
+        losses = progress["losses"]
+        episode_count = progress["episodes"]
+        first_position = progress["next_position"]
+        rng.bit_generator.state = progress["rng"]
+    elif optimizer is not None:
         optimizer.zero_grad()
-    for i in rng.permutation(len(tables)):
+    for position, i in enumerate(order[first_position:], start=first_position):
+        if len(losses) >= budget:
+            break
+        initial_count = len(losses)
+        episodes_left = len(tables) - position
+        quota = (budget - initial_count + episodes_left - 1) // episodes_left
+        limit = initial_count + quota
         episode = read_episode(args.raw, tables[i])
         rig, microwave = make_rig(episode, assets, args.size)
         try:
             parts = part_geometries(rig, microwave)
-            for frame in range(0, len(episode.states), args.stride):
+            frames = rng.permutation(np.arange(0, len(episode.states), args.stride))
+            for frame in frames:
                 reset_demo(rig.model, rig.data, episode.states[frame])
                 packet = rig.frame(frame, episode.proprio[frame])
-                for view in packet.cameras:
+                for camera_index, view in enumerate(packet.cameras):
                     mask = view.masks.get(microwave+":door")
                     if mask is None:
                         continue
@@ -204,20 +257,22 @@ def run_frames(args, capnet, tables, rng, budget, optimizer=None):
                         optimizer.step()
                         optimizer.zero_grad()
                     if optimizer is None:
-                        metrics.extend(metric_rows(prediction, truth, poses, world, rng))
-                    if len(losses) >= budget:
+                        trial = np.random.default_rng([args.seed, int(i), int(frame), camera_index])
+                        metrics.extend(metric_rows(prediction, truth, poses, world, trial))
+                    if len(losses) >= limit:
                         break
-                if len(losses) >= budget:
+                if len(losses) >= limit:
                     break
         finally:
             rig.close()
-        if len(losses) >= budget:
-            break
+        episode_count += int(len(losses) > initial_count)
+        if save_progress is not None:
+            save_progress(dict(losses=losses, episodes=episode_count, next_position=position+1, rng=rng.bit_generator.state))
     if not losses:
         raise ValueError("No visible annotated microwave parts at the configured camera resolution")
     if optimizer is not None and len(losses) % args.batch:
         optimizer.step()
-    result = dict(loss=float(np.mean(losses)), observations=len(losses))
+    result = dict(loss=float(np.mean(losses)), observations=len(losses), episodes=episode_count)
     if optimizer is None:
         for cat in (DOOR, BUTTON):
             rows = [row for row in metrics if row["category"] == cat]

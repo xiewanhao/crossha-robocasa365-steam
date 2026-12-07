@@ -9,6 +9,7 @@ from pathlib import Path
 
 import mujoco
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from .cli import native_assets, perception, split_for
 from .contracts import HORIZON, SKILLS, compile_call
@@ -17,6 +18,9 @@ from .native import (Rig, labeled_points, native_labels, object_center, proposal
                      resolve_xml, with_distractors, world_from_base)
 from .steam_data import BOWL_STEP, Episode, SubtaskAnnotationError, TASK, VEGETABLE_STEP, read_episode
 from .steam_world import make_env, reset_episode
+
+
+BUTTON_FIELD_CONVENTION = "inward_panel_normal"
 
 
 @dataclass(frozen=True)
@@ -96,7 +100,31 @@ def measured_fields(call, rig, candidates, placement):
     return dict(contact=item_pos + item_rot @ tcp, goal_point=target_pos + target_rot @ goal)
 
 
-def prepare_episode(episode, assets, perception_model, output, stride, size, fallback):
+def demonstrated_tcp_reference(episode, step, count):
+    """Express the measured next TCP poses in the window's initial base frame."""
+    proprio = episode.proprio
+    initial = proprio[step]
+    future = proprio[np.minimum(np.arange(step + 1, step + count + 1), len(proprio) - 1)]
+    base = Rotation.from_quat(initial[3:7])
+    future_base = Rotation.from_quat(future[:, 3:7])
+    world_tcp = future[:, :3] + future_base.apply(future[:, 7:10])
+    position = base.inv().apply(world_tcp - initial[:3])
+    orientation = base.inv() * future_base * Rotation.from_quat(future[:, 10:14])
+    rotation = (orientation * Rotation.from_quat(initial[10:14]).inv()).as_rotvec()
+    grip = np.where(episode.action[step:step+count, 11] >= .5, 1., -1.)
+    return np.column_stack((position, position - initial[7:10], rotation, grip)).astype(np.float32)
+
+
+def check_cached_call(path, skill, reference_source):
+    with np.load(path, allow_pickle=False) as cached:
+        meta = json.loads(str(cached["meta"]))
+    if meta.get("reference_source") != reference_source:
+        raise ValueError(f"Reference source changed for {path}; use a separate output directory")
+    if skill == "press_start" and meta.get("field_convention") != BUTTON_FIELD_CONVENTION:
+        raise ValueError(f"Button field convention changed for {path}; prepare it in a separate output directory")
+
+
+def prepare_episode(episode, assets, perception_model, output, stride, size, fallback, *, demo_tcp_reference=False):
     label_source = attach_replay_labels(episode, assets)
     rig, microwave = make_rig(episode, assets, size)
     progress = []
@@ -105,27 +133,39 @@ def prepare_episode(episode, assets, perception_model, output, stride, size, fal
         for index, call in enumerate(records(episode, microwave)):
             path = output / f"{episode.table.stem}-{index}-{call.skill}.npz"
             report_row = dict(skill=call.skill, output=str(path), label_source=label_source)
+            reference_source = "measured_demo_tcp" if demo_tcp_reference else None
+            convention = BUTTON_FIELD_CONVENTION if call.skill == "press_start" else None
             if path.exists():
+                check_cached_call(path,call.skill,reference_source)
                 report.append({**report_row, "cached": True})
             else:
-                rows, missed = prepare_call(call, episode, rig, perception_model, stride, fallback)
+                rows, missed = prepare_call(call, episode, rig, perception_model, stride, fallback,
+                                             demo_tcp_reference=demo_tcp_reference)
                 report.append({**report_row, "windows": len(rows), "missed": missed})
                 if rows:
                     write_episode(path, rows, skill=call.skill, layout=str(episode.meta["layout_id"]),
                                   instruction=episode.meta["lang"], space="robocasa_normalized",
-                                  source=str(episode.table), progress=progress, label_source=label_source)
+                                  source=str(episode.table), progress=progress, label_source=label_source,
+                                  reference_source=reference_source, field_convention=convention)
             progress.append(dict(skill=call.skill, bindings=call.roles, status="completed"))
     finally:
         rig.close()
     return report
 
 
-def prepare_call(call, episode, rig, perception_model, stride, fallback, references=None):
+def prepare_call(call, episode, rig, perception_model, stride, fallback, references=None, *,
+                 demo_tcp_reference=False, reference_blocks=None):
     past = np.arange(-7, 1)
     placement = place_targets(call, episode, rig) if call.grasp is not None else None
     rows, missed = [], 0
     perception_model.reset()
-    for step in range(call.start, call.stop, stride):
+    windows = [(step, min(step+HORIZON,call.stop)) for step in range(call.start,call.stop,stride)]
+    if reference_blocks is not None:
+        blocks = [(begin,end) for begin,end in reference_blocks if call.start<=begin<end<=call.stop]
+        if not blocks:
+            raise ValueError(f"Missing paired OSC reference blocks for {episode.table}/{call.skill}")
+        windows = blocks[::max(1, (stride+HORIZON-1)//HORIZON)]
+    for step, stop in windows:
         reset_demo(rig.model, rig.data, episode.states[step])
         packet = rig.frame(step // stride, episode.proprio[step],
                            history=episode.proprio[np.maximum(0, step + past)])
@@ -149,14 +189,16 @@ def prepare_call(call, episode, rig, perception_model, stride, fallback, referen
         labels = measured_fields(call, rig, candidates, placement)
         bindings = {role: part.uid for role, part in candidates.items()}
         invocation = compile_call(call.skill, bindings, {uid: p.kind for uid, p in snap.parts.items()})
-        count = min(HORIZON, call.stop - step)
+        count = stop - step
         action = np.zeros((HORIZON, 12), np.float32)
         action[:count] = episode.action[step:step+count]
         ref=None
-        if references is not None:
-            ref=np.zeros((HORIZON,references.shape[-1]),np.float32)
-            ref[:count]=references[step:step+count]
-            ref[count:]=ref[count-1]
+        if demo_tcp_reference:
+            ref=demonstrated_tcp_reference(episode,step,count)
+        elif references is not None:
+            ref=references[step:step+count]
+        if ref is not None:
+            ref=np.pad(ref,((0,HORIZON-count),(0,0)),mode="edge")
         rows.append(pack_frame(snap,invocation,labels,action,np.arange(HORIZON)<count,reference=ref))
     return rows, missed
 
@@ -173,9 +215,17 @@ def prepare_expert(manifest, assets, perception_model, out, args):
         references=frames["reference"]
     if references.shape!=(len(ep.states),10) or not np.isfinite(references).all():
         raise ValueError(f"Invalid expert references: {manifest}")
+    blocks=source.get("reference_blocks")
+    if blocks is not None:
+        boundaries=[(start,stop) for start,stop in blocks]
+        if (not boundaries or boundaries[0][0]!=0 or boundaries[-1][1]!=len(ep.states)
+                or any(not 0<stop-start<=HORIZON for start,stop in boundaries)
+                or any(left[1]!=right[0] for left,right in zip(boundaries,boundaries[1:]))):
+            raise ValueError(f"Invalid OSC reference block boundaries: {manifest}")
+    reference_source="commanded_osc_blocks" if blocks is not None else "commanded_osc"
     rig,microwave=make_rig(ep,assets,args.size)
     split=split_for(ep.meta["layout_id"])
-    progress=[]
+    progress=list(source.get("initial_progress",()))
     try:
         for index, record in enumerate(source["calls"]):
             if record["error"] or record["stop"]<=record["start"]:
@@ -189,12 +239,16 @@ def prepare_expert(manifest, assets, perception_model, out, args):
                 roles["receptacle"]=(microwave if receiver=="microwave" else receiver)+":receptacle"
             call=Call(skill,roles,record["start"],record["stop"],record.get("grasp"),record.get("release"))
             destination=out/split/f'{root.name}-{index}-{skill}.npz'
-            if not destination.exists():
-                data,missed=prepare_call(call,ep,rig,perception_model,args.stride,args.annotation_fallback,references)
+            if destination.exists():
+                check_cached_call(destination,skill,reference_source)
+            else:
+                data,missed=prepare_call(call,ep,rig,perception_model,args.stride,args.annotation_fallback,references,
+                                         reference_blocks=blocks)
                 if data:
                     write_episode(destination,data,skill=skill,layout=str(ep.meta["layout_id"]),
                                   instruction=ep.meta["lang"],space="robocasa_normalized",source=str(manifest),
-                                  progress=progress,label_source="scripted_osc")
+                                  progress=progress,label_source="scripted_osc",reference_source=reference_source,
+                                  field_convention=BUTTON_FIELD_CONVENTION if skill=="press_start" else None)
                 print(json.dumps(dict(episode=str(manifest),skill=skill,windows=len(data),missed=missed)),flush=True)
             progress.append(dict(skill=skill,bindings=roles,status="completed"))
     finally:
@@ -218,9 +272,13 @@ def main():
     parser.add_argument("--annotation-fallback", action="store_true")
     parser.add_argument("--no-video", action="store_true")
     parser.add_argument("--target-eval",action="store_true",help="Prepare target data exclusively under the test directory")
+    parser.add_argument("--demo-tcp-reference",action="store_true",
+                        help="Pair pretrain demo actions with measured next TCP poses")
     args = parser.parse_args()
     if min(args.size,args.stride)<1 or (args.episodes is not None and args.episodes<1):
         parser.error("Size, stride and episode limits must be positive")
+    if args.demo_tcp_reference and (args.expert is not None or args.target_eval):
+        parser.error("Measured demo TCP references require --raw from the pretrain split")
     assets = native_assets(args)
     if args.expert is not None:
         if args.target_eval:
@@ -245,7 +303,8 @@ def main():
         episode = read_episode(args.raw, table)
         split = "test" if args.target_eval else split_for(episode.meta["layout_id"])
         try:
-            report=prepare_episode(episode,assets,model,args.out/split,args.stride,args.size,args.annotation_fallback)
+            report=prepare_episode(episode,assets,model,args.out/split,args.stride,args.size,args.annotation_fallback,
+                                   demo_tcp_reference=args.demo_tcp_reference)
         except SubtaskAnnotationError as err:
             rejected.append(dict(episode=str(table),split=split,error=str(err)))
             print(json.dumps(rejected[-1]),flush=True)

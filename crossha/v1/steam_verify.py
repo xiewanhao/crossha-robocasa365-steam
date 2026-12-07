@@ -78,17 +78,42 @@ def wilson(successes, total):
     return [max(0.,mean-width),min(1.,mean+width)]
 
 
+def decision_metrics(rollouts,gt):
+    expected_count=attempted=skill_correct=joint_correct=0
+    for row in rollouts:
+        expected=row.get("expected_calls")
+        if not expected:
+            continue
+        expected_count+=len(expected)
+        initial_count=1 if row["protocol"]=="PA" else 0
+        for truth,actual in zip(expected,row["progress"][initial_count:]):
+            attempted+=1
+            selected=actual.get("invocation",{}).get("skill")
+            correct=selected==truth["skill"]
+            skill_correct+=correct
+            joint_correct+=correct and actual.get("selected_bindings")==truth["bindings"]
+    if not expected_count:
+        return None
+    return dict(expected=expected_count,attempted=attempted,
+                skill_correct=skill_correct if "select" not in gt else None,
+                skill_accuracy=skill_correct/attempted if attempted and "select" not in gt else None,
+                skill_and_binding_correct=joint_correct if "bind" not in gt else None,
+                skill_and_binding_accuracy=joint_correct/attempted if attempted and "bind" not in gt else None)
+
+
 def summarize(root):
     groups={}
     for protocol in ("PA","PB"):
         for item in sorted(root.glob(f"{protocol}-*.json")):
             result=json.loads(item.read_text())
-            key=(result["protocol"],tuple(result.get("gt",[])),tuple(result.get("privileged_used",[])))
+            evaluation=json.dumps(result.get("evaluation"),sort_keys=True)
+            key=(result["protocol"],tuple(result.get("gt",[])),tuple(result.get("privileged_used",[])),
+                 result.get("stage"),evaluation)
             groups.setdefault(key,[]).append(result)
     if not groups:
         raise FileNotFoundError(f"No PA or PB episode reports in {root}")
     summaries=[]
-    for (protocol,gt,privileged),rollouts in groups.items():
+    for (protocol,gt,privileged,stage,evaluation),rollouts in groups.items():
         seeds={row["seed"] for row in rollouts}
         if len(seeds)!=len(rollouts):
             raise ValueError(f"Multiple {protocol} rows share an evaluation seed")
@@ -97,9 +122,18 @@ def summarize(root):
         phases={name:sum(row["state"][name] for row in rollouts)/total
                 for name in ("vegetable_in_bowl","bowl_in_microwave","door_closed","turned_on")}
         timings=[block["elapsed_ms"] for row in rollouts for block in row["trace"] if "elapsed_ms" in block]
-        summaries.append(dict(protocol=protocol,episodes=total,successes=successes,success_rate=successes/total,
-                              wilson_ci95=wilson(successes,total),subtask_end_state_rates=phases,gt=gt,
-                              privileged_used=privileged,block_ms_p50_p95=np.percentile(timings,[50,95]).tolist() if timings else None))
+        summary=dict(protocol=protocol,episodes=total,successes=successes,success_rate=successes/total,
+                     wilson_ci95=wilson(successes,total),subtask_end_state_rates=phases,gt=gt,
+                     privileged_used=privileged,block_ms_p50_p95=np.percentile(timings,[50,95]).tolist() if timings else None)
+        decisions=decision_metrics(rollouts,gt)
+        if decisions is not None:
+            summary["decisions"]=decisions
+        if stage is not None:
+            summary["stage"]=stage
+        settings=json.loads(evaluation)
+        if settings is not None:
+            summary["evaluation"]=settings
+        summaries.append(summary)
     return summaries
 
 

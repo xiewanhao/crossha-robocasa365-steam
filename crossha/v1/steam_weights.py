@@ -79,7 +79,7 @@ def fetch_all(out, workers):
         raise ValueError("The pinned repository does not expose model shard hashes")
     out.mkdir(parents=True,exist_ok=True)
     for f in members:
-        if f.path.endswith((".json",".txt",".model")):
+        if f.path.endswith((".json",".txt",".model",".jinja")):
             hf_hub_download(REPO,f.path,revision=REVISION,local_dir=out,endpoint=api.endpoint,token=False)
     with ThreadPoolExecutor(workers) as pool:
         list(pool.map(lambda f:fetch_payload(f,out,api.endpoint,repo=REPO,revision=REVISION),payloads))

@@ -1,6 +1,7 @@
 """Run a trained selector and policy on both SteamInMicrowave protocols."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 from time import perf_counter
@@ -13,9 +14,9 @@ from .contracts import compile_call
 from .native import RoboCasaBackend
 from .network import Backbone, Network
 from .observation import Perception
-from .runtime import Policy
+from .runtime import Policy, checkpoint_has_trained_repair
 from .steam_data import TASK, read_episode
-from .steam_world import PandaOSC, SteamWorld, make_env, reset_episode
+from .steam_world import PandaOSC, SteamWorld, make_env, reset_pa
 from scipy.spatial.transform import Rotation
 
 
@@ -32,41 +33,82 @@ class GroundTruthParts:
         return []
 
 
+def expected_calls(protocol,microwave):
+    calls=[
+        dict(skill="place_in_microwave",bindings={"object":"bowl","receptacle":f"{microwave}:receptacle"}),
+        dict(skill="close_door",bindings={"part":f"{microwave}:door"}),
+        dict(skill="press_start",bindings={"part":f"{microwave}:button"}),
+    ]
+    if protocol=="PB":
+        calls.insert(0,dict(skill="place_in_microwave",bindings={"object":"vegetable","receptacle":"bowl:receptacle"}))
+    return calls
+
+
 class SteamOverrides:
     def __init__(self,world,flags,protocol,*,align_enabled):
         self.world=world
         self.flags=set(flags)
         self.protocol=protocol
         self.align_enabled=align_enabled
+        self.grasp_height={}
 
     def has(self,flag):
         return flag in self.flags
 
+    def bound_world(self,inv,snapshot):
+        role="receptacle" if inv.skill=="place_in_microwave" else "part"
+        owner=snapshot.parts[inv.bindings[role]].proposal.rsplit(":",1)[0]
+        if owner in ("bowl",self.world.microwave.name):
+            return self.world
+        return SteamWorld(self.world.env,microwave=self.world.env.fixtures[owner])
+
     def align(self,backend,inv,snapshot,*,carrying):
         if inv.skill!="place_in_microwave" and carrying:
             return 0
+        controller=PandaOSC(backend.env)
+        backoff=0.
+        lateral_travel=0.
+        world=self.bound_world(inv,snapshot)
         if inv.skill=="place_in_microwave":
-            obj=snapshot.parts[inv.bindings["object"]].proposal
+            obj=snapshot.parts[inv.bindings["object"]].proposal.removesuffix(":object")
             if not carrying:
-                fixture=self.world.env.sink if obj=="vegetable" else self.world.env.counter
-                point=self.world.grasp_point(obj)
-            elif self.world.grasped(obj):
+                fixture=world.env.sink if obj=="vegetable" else world.env.counter
+                point=world.grasp_point(obj)
+            elif world.grasped(obj):
+                height=controller.tcp()[0][2]
+                start=self.grasp_height.setdefault(obj,height)
                 key=snapshot.parts[inv.bindings["receptacle"]].proposal
                 receiver="bowl" if key=="bowl:receptacle" else "microwave"
-                fixture=self.world.env.counter if receiver=="bowl" else self.world.microwave
-                point,_=self.world.placement(receiver)
+                fixture=world.env.counter if receiver=="bowl" else world.microwave
+                point,_=world.placement(receiver,item=obj)
+                payload=snapshot.parts[inv.bindings["object"]].points
+                offset=height-float(np.median(payload[:,2]))
+                base_height=float(snapshot.world_from_base[2,3])
+                clearance=min(point[2]+offset+.045,base_height+.66)
+                if height<max(start+.12,clearance):
+                    return 0
+                if receiver=="bowl":
+                    lateral_travel=.65
             else:
+                self.grasp_height.pop(obj,None)
                 return 0
         else:
-            fixture=self.world.microwave
-            point=self.world.door().handle if inv.skill=="close_door" else self.world.button()[0]
-        controller=PandaOSC(backend.env)
-        target,facing=self.world.parking(fixture,point)
+            fixture=world.microwave
+            point=world.door().handle if inv.skill=="close_door" else world.button()[0]
+            backoff=.18 if inv.skill=="close_door" else .17
+        target,facing=world.parking(fixture,point)
+        if backoff:
+            target=target+backoff*world.front(fixture)[:2]
+        if lateral_travel:
+            sideways=np.array([-facing[1],facing[0]])
+            target=target+np.clip(np.dot(point[:2]-target,sideways),-lateral_travel,lateral_travel)*sideways
         executed=0
 
         def actions():
             nonlocal executed
             for _ in range(352):
+                if carrying and not world.grasped(obj):
+                    break
                 pos,rot=controller.base_pose()
                 if np.linalg.norm(pos[:2]-target)<.045 and np.dot(rot[:2,0],facing[:2])>.985:
                     break
@@ -95,11 +137,12 @@ class SteamOverrides:
                             target=inv.target,tolerance=inv.tolerance)
 
     def done(self,inv,snapshot):
-        state=self.world.status()
         if inv.skill=="close_door":
-            return state["door_closed"]
+            world=self.bound_world(inv,snapshot)
+            return world.microwave.is_closed(env=world.env)
         if inv.skill=="press_start":
-            return state["turned_on"]
+            return self.bound_world(inv,snapshot).microwave.get_state()["turned_on"]
+        state=self.world.status()
         obj=snapshot.parts[inv.bindings["object"]].proposal
         receptacle=snapshot.parts[inv.bindings["receptacle"]].proposal
         if obj=="vegetable" and receptacle=="bowl:receptacle":
@@ -109,18 +152,19 @@ class SteamOverrides:
         return False
 
     def fields(self,inv,snapshot,tensor):
+        world=self.bound_world(inv,snapshot)
         if inv.skill=="close_door":
-            door=self.world.door()
+            door=world.door()
             physical=dict(axis=door.axis,pivot=door.pivot,coordinate=np.array([door.angle]),contact=door.handle)
         elif inv.skill=="press_start":
-            point,direction=self.world.button()
+            point,direction=world.button()
             physical=dict(axis=direction,contact=point)
         else:
-            obj=snapshot.parts[inv.bindings["object"]].proposal
+            obj=snapshot.parts[inv.bindings["object"]].proposal.removesuffix(":object")
             target=snapshot.parts[inv.bindings["receptacle"]].proposal
-            item=self.world.grasp_point(obj)
+            item=world.grasp_point(obj)
             receiver="bowl" if target=="bowl:receptacle" else "microwave"
-            goal,_=self.world.placement(receiver)
+            goal,_=world.placement(receiver,item=obj)
             physical=dict(contact=item,goal_point=goal)
         output={}
         for name,role in inv.spec.requests:
@@ -154,38 +198,80 @@ def run(args):
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     if not set(ALLOWED)<=set(checkpoint["skills"]) or checkpoint["action_space"] != "robocasa_normalized":
         raise ValueError("An online SteamInMicrowave checkpoint must contain all three native skills")
+    offset = args.episode_offset
+    stop = offset + args.episodes
     tables = []
     if args.protocol == "PA":
         if args.raw is None:
             raise ValueError("P-A requires --raw pointing to official target demonstrations")
-        tables = sorted((args.raw/"data").rglob("*.parquet"))[:args.episodes]
-        if len(tables) != args.episodes:
-            raise ValueError(f"Only {len(tables)} target demonstration resets are available")
-    backbone = Backbone(args.backbone or Path(checkpoint["backbone"]), args.device)
+        tables = sorted((args.raw/"data").rglob("*.parquet"))
+        if len(tables) < stop:
+            raise ValueError(f"Only {len(tables)} target demonstration resets are available, requested through index {stop - 1}")
+    backbone_path = args.backbone or Path(checkpoint["backbone"])
+    flags=set(args.gt if args.gt is not None else STAGES[args.stage])
+    with args.checkpoint.open("rb") as file:
+        checkpoint_digest = hashlib.file_digest(file, "sha256").hexdigest()
+    source_dir = Path(__file__).parent
+    code = ("steam_rollout.py","runtime.py","network.py","native.py","observation.py","steam_world.py","contracts.py",
+            "cli.py","steam_button.py")
+    source_fingerprint = hashlib.sha256()
+    for name in code:
+        with (source_dir/name).open("rb") as file:
+            source_fingerprint.update(hashlib.file_digest(file,"sha256").digest())
+    weights = [*backbone_path.glob("*.safetensors"), backbone_path/"config.json",
+               args.capnet_dir/"ckpt.pth", args.capnet_dir/"sam2.1_hiera_large.pt"]
+    if args.button_detector is not None:
+        weights.append(args.button_detector)
+    weight_files = {}
+    for path in sorted(weights):
+        if path.is_file():
+            stat = path.stat()
+            weight_files[str(path.resolve())] = [stat.st_size,stat.st_mtime_ns]
+    settings = dict(checkpoint_sha256=checkpoint_digest, backbone=str(backbone_path.resolve()),
+                    capnet_dir=str(args.capnet_dir.resolve()), size=args.size, capnet_roi=args.capnet_roi,
+                    capnet_points=args.capnet_points, video=not args.no_video, device=args.device,
+                    perception_device=args.perception_device, max_blocks=args.max_blocks, stage=args.stage,
+                    gt=sorted(flags), oracle_status=args.oracle_status, sim_part_mask=args.sim_part_mask,
+                    button_detector=str(args.button_detector.resolve()) if args.button_detector is not None else None,
+                    base_align=not args.no_base_align, code_sha256=source_fingerprint.hexdigest(), weights=weight_files)
+    pending = []
+    trials = []
+    for index in range(offset, stop):
+        seed = args.seed + index
+        table = tables[index] if tables else None
+        out = args.out / f"{args.protocol}-{index:04d}.json"
+        if args.resume and out.is_file():
+            result=json.loads(out.read_text())
+            if (result.get("evaluation") != settings or result.get("seed") != seed or
+                    result.get("protocol") != args.protocol or result.get("episode") != (str(table) if table else None)):
+                raise ValueError(f"Evaluation settings changed for {out}; use a separate output directory")
+            trials.append(result)
+        else:
+            pending.append((seed,table,out))
+    if not pending:
+        print_summary(args.protocol,trials)
+        return
+    backbone = Backbone(backbone_path, args.device)
     if backbone.width != checkpoint["context_width"]:
         raise ValueError("Checkpoint feature width does not match the frozen backbone")
     model = Network(backbone.width, checkpoint["width"], ca1=checkpoint["ca1"]).to(args.device)
     model.load_state_dict(checkpoint["model"])
-    flags=set(args.gt if args.gt is not None else STAGES[args.stage])
     component4=Perception(GroundTruthParts()) if "perception" in flags else perception(args)
-    policy = Policy(backbone, model, component4, checkpoint["action_space"])
+    policy = Policy(backbone, model, component4, checkpoint["action_space"],
+                    repair_enabled=checkpoint_has_trained_repair(checkpoint,args.checkpoint),
+                    exclude_completed_bindings=True)
     args.out.mkdir(parents=True, exist_ok=True)
-    trials = []
-    for trial in range(args.episodes):
-        seed = args.seed + trial
-        episode = read_episode(args.raw, tables[trial]) if tables else None
+    for seed,table,out in pending:
+        episode = read_episode(args.raw,table) if table is not None else None
         env = make_env(seed=seed, split="target", episode=episode)
         backend = None
         try:
-            if episode is not None and episode.names is None:
-                reset_episode(env, episode, 0)
-                episode.recover_labels(env)
-            frame = episode.after_vegetable_place if episode is not None else None
-            initial = reset_episode(env, episode, frame) if episode is not None else env.reset()
+            if episode is not None:
+                initial, frame, annotated = reset_pa(env, episode)
+            else:
+                initial, frame, annotated = env.reset(), None, None
             world = SteamWorld(env)
             before = world.status()
-            if episode is not None and (not before["vegetable_in_bowl"] or before["bowl_in_microwave"]):
-                raise ValueError(f"Invalid P-A reset at episode {tables[trial]} frame {frame}")
             backend = RoboCasaBackend(env, TASK, args.size, oracle_status=args.oracle_status,
                                       sim_part_mask=args.sim_part_mask or "perception" in flags, initial_obs=initial)
             progress = () if episode is None else (dict(skill="place_in_microwave", status="completed",
@@ -207,8 +293,10 @@ def run(args):
                 privileged.append("base_align")
             result = dict(protocol=args.protocol, seed=seed, frame=frame, episode=str(episode.table) if episode else None,
                           initial=before, state=world.status(), privileged_used=privileged,
-                          gt=sorted(flags),stage=args.stage,elapsed_s=perf_counter()-start, **trajectory)
-            out = args.out / f"{args.protocol}-{trial:04d}.json"
+                          gt=sorted(flags),stage=args.stage,evaluation=settings,expected_calls=expected_calls(args.protocol,world.microwave.name),
+                          elapsed_s=perf_counter()-start, **trajectory)
+            if annotated is not None:
+                result["annotated_frame"] = annotated
             temp = out.with_suffix(".tmp")
             temp.write_text(json.dumps(result, indent=2))
             temp.replace(out)
@@ -219,9 +307,13 @@ def run(args):
                 backend.close()
             else:
                 env.close()
+    print_summary(args.protocol,trials)
+
+
+def print_summary(protocol,trials):
     successes = sum(row["state"]["official_success"] for row in trials)
     blocks = [block["elapsed_ms"] for row in trials for block in row["trace"] if "elapsed_ms" in block]
-    print(json.dumps(dict(protocol=args.protocol, episodes=len(trials), successes=successes,
+    print(json.dumps(dict(protocol=protocol, episodes=len(trials), successes=successes,
                           chunk_ms_p50_p95=np.percentile(blocks,[50,95]).tolist() if blocks else None)), flush=True)
 
 
@@ -234,6 +326,8 @@ def main():
     parser.add_argument("--raw", type=Path)
     parser.add_argument("--protocol", choices=("PA","PB"), required=True)
     parser.add_argument("--episodes", type=int, default=100)
+    parser.add_argument("--episode-offset", type=int, default=0)
+    parser.add_argument("--resume", action="store_true", help="Reuse matching episode reports in the output directory")
     parser.add_argument("--max-blocks", type=int, default=24)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--device", default="cuda")
@@ -242,9 +336,10 @@ def main():
     parser.add_argument("--oracle-status", action="store_true")
     parser.add_argument("--no-base-align",action="store_true")
     parser.add_argument("--sim-part-mask", action="store_true")
+    parser.add_argument("--button-detector", type=Path, help="Test the learned dense RGB-D button detector")
     args = parser.parse_args()
-    if args.episodes < 1:
-        parser.error("--episodes must be positive")
+    if args.episodes < 1 or args.episode_offset < 0:
+        parser.error("--episodes must be positive and --episode-offset nonnegative")
     run(args)
 
 

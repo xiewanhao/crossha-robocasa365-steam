@@ -91,9 +91,10 @@ WHOLE_KINDS = {"object", "receptacle"}
 
 
 class Perception:
-    def __init__(self, capnet, video_model=None):
+    def __init__(self, capnet, video_model=None, *, button_detector=None):
         self.capnet = capnet
         self.video_model = video_model
+        self.button_detector = button_detector
         self.reset()
 
     def reset(self):
@@ -128,7 +129,16 @@ class Perception:
         predictions={}
         for proposal, kind in obs.proposals.items():
             groups = []
-            for view in obs.cameras:
+            button_frame = None
+            if kind=="button" and self.button_detector is not None:
+                button_frame=obs.calibrated_frames.get(proposal.removesuffix(":button")+":door")
+            views=obs.cameras
+            if button_frame is not None:
+                cloud=self.button_detector.detect(views,proposal,button_frame)
+                if cloud is not None:
+                    groups=[[(cloud,None,0.,"dense_rgbd_button")]]
+                    views=()
+            for view in views:
                 mask = view.masks.get(proposal)
                 if mask is None:
                     continue

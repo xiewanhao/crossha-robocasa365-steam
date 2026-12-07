@@ -9,7 +9,7 @@ import torch
 from .contracts import SKILLS, STEAM_SEQUENCE, TASKS
 from .network import Backbone, Network
 from .observation import Perception
-from .runtime import Policy
+from .runtime import Policy, checkpoint_has_trained_repair
 from .train import read_records
 from .steam_data import split_for
 
@@ -73,7 +73,11 @@ def perception(args):
     from ..articulation.capnet import CAPNet
     c4=CAPNet(weights=args.capnet_dir,video=not args.no_video,device=args.perception_device,
               roi_size=args.capnet_roi,point_count=args.capnet_points)
-    return Perception(c4,c4.sam.model if not args.no_video else None)
+    button=None
+    if getattr(args,"button_detector",None) is not None:
+        from .steam_button import ButtonPixels
+        button=ButtonPixels().load(args.button_detector)
+    return Perception(c4,c4.sam.model if not args.no_video else None,button_detector=button)
 
 
 def prepare(args):
@@ -122,7 +126,8 @@ def rollout(args):
     env=create_env(args.task,split=args.split,seed=args.seed)
     backend=RoboCasaBackend(env,args.task,args.size,oracle_status=args.oracle_status,sim_part_mask=args.sim_part_mask)
     try:
-        policy=Policy(backbone,net,perception(args),checkpoint["action_space"])
+        policy=Policy(backbone,net,perception(args),checkpoint["action_space"],
+                      repair_enabled=checkpoint_has_trained_repair(checkpoint,args.checkpoint))
         plan=STEAM_SEQUENCE if args.task=="SteamInMicrowave" else None
         if plan and args.target is not None:
             raise ValueError("Use the task's per-skill targets for a composite rollout")

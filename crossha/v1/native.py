@@ -23,6 +23,26 @@ class Proposal:
     owner: str
 
 
+def fixed_fixture_frame(model, data, owner):
+    for body in (owner, owner + "_main"):
+        index = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, body)
+        if index >= 0 and model.body_jntnum[index] == 0:
+            frame = np.eye(4)
+            frame[:3, :3] = data.xmat[index].reshape(3, 3)
+            frame[:3, 3] = data.xpos[index]
+            return frame
+    return None
+
+
+def microwave_button_pose(model, data, owner):
+    geom = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, owner + "_start_button")
+    fixed = fixed_fixture_frame(model, data, owner)
+    if geom < 0 or fixed is None:
+        raise ValueError(f"Missing start-button geometry or microwave frame for {owner}")
+    # Button contact is made from the panel's front (negative fixture Y).
+    return data.geom_xpos[geom].copy(), fixed[:3, 1].copy()
+
+
 def sim_arrays(sim):
     return sim.model._model,sim.data._data
 
@@ -44,7 +64,7 @@ def world_from_base(state):
 
 
 class Rig:
-    def __init__(self,model,data,proposals,size=224,cameras=CAMERAS):
+    def __init__(self,model,data,proposals,size=224,cameras=CAMERAS,*,label_button_proxy=True):
         self.model,self.data,self.size=model,data,size
         self.proposals=proposals
         self.cameras=[c for c in cameras if mujoco.mj_name2id(model,mujoco.mjtObj.mjOBJ_CAMERA,c)>=0]
@@ -55,11 +75,25 @@ class Rig:
         model.vis.global_.offheight=max(model.vis.global_.offheight,size)
         model.vis.global_.offwidth=max(model.vis.global_.offwidth,size)
         self.render=mujoco.Renderer(model,height=size,width=size)
+        # Multisampling blends adjacent segmentation IDs on silhouette edges.
+        # Keep the demonstration's original sampling for the RGB-D pass.
+        offsamples=model.vis.quality.offsamples
+        model.vis.quality.offsamples=0
+        try:
+            self.label_render=mujoco.Renderer(model,height=size,width=size)
+        except BaseException:
+            self.render.close()
+            raise
+        finally:
+            model.vis.quality.offsamples=offsamples
+        self.label_render.enable_segmentation_rendering()
         self.options=mujoco.MjvOption()
         self.options.geomgroup[:]=[0,1,0,0,0,0]
         self.options.sitegroup[:]=0
         geom_names=[mujoco.mj_id2name(model,mujoco.mjtObj.mjOBJ_GEOM,i) or "" for i in range(model.ngeom)]
         body_names=[mujoco.mj_id2name(model,mujoco.mjtObj.mjOBJ_BODY,i) or "" for i in range(model.nbody)]
+        button_names={info.owner+"_start_button" for info in proposals.values() if info.kind=="button"} if label_button_proxy else set()
+        self.button_geoms=np.array([i for i,name in enumerate(geom_names) if name in button_names],np.int64)
         self.geom={}
         for name,info in proposals.items():
             self.geom[name]=np.array([i for i,g in enumerate(geom_names)
@@ -75,16 +109,30 @@ class Rig:
             r.enable_depth_rendering()
             depth=r.render().copy()
             r.disable_depth_rendering()
-            r.enable_segmentation_rendering()
-            seg=r.render().copy()
-            r.disable_segmentation_rendering()
-            geom=(seg[...,1]==int(mujoco.mjtObj.mjOBJ_GEOM))
+            labels=self.label_render
+            labels.update_scene(self.data,camera=name,scene_option=self.options)
+            whole_seg=labels.render()
+            seg=whole_seg
+            # The button proxy contributes to supervision masks only.
+            buttons=self.button_geoms
+            if len(buttons):
+                groups=self.model.geom_group[buttons]
+                alpha=self.model.geom_rgba[buttons,3]
+                try:
+                    self.model.geom_group[buttons]=1
+                    self.model.geom_rgba[buttons,3]=1
+                    labels.update_scene(self.data,camera=name,scene_option=self.options)
+                    seg=labels.render()
+                finally:
+                    self.model.geom_group[buttons]=groups
+                    self.model.geom_rgba[buttons,3]=alpha
+            geom=(whole_seg[...,1]==int(mujoco.mjtObj.mjOBJ_GEOM))
             masks={}
             shared={}
             for key,ids in self.geom.items():
                 mask=shared.get(self.proposals[key].owner)
                 if mask is None:
-                    mask=geom&np.isin(seg[...,0],ids)
+                    mask=geom&np.isin(whole_seg[...,0],ids)
                     shared[self.proposals[key].owner]=mask
                 if mask.sum()>=40:
                     masks[key]=mask
@@ -99,6 +147,7 @@ class Rig:
                            {k:v.kind for k,v in self.proposals.items()},events=events,calibrated_frames=calibrated_frames or {},proprio_window=history)
 
     def close(self):
+        self.label_render.close()
         self.render.close()
 
 
@@ -120,7 +169,7 @@ class RoboCasaBackend:
         prop=self.state()
         self.history=deque((prop.copy() for _ in range(8)),maxlen=8)
         model,data=sim_arrays(env.sim)
-        self.rig=Rig(model,data,self.proposals,size=size)
+        self.rig=Rig(model,data,self.proposals,size=size,label_button_proxy=False)
         self.oracle_status=oracle_status
         self.sim_part_mask=sim_part_mask
         self.success=False
@@ -131,12 +180,8 @@ class RoboCasaBackend:
         for name,proposal in self.proposals.items():
             if proposal.kind!="door":
                 continue
-            fixed=next((mujoco.mj_name2id(model,mujoco.mjtObj.mjOBJ_BODY,body)
-                        for body in (proposal.owner,proposal.owner+"_main") if mujoco.mj_name2id(model,mujoco.mjtObj.mjOBJ_BODY,body)>=0),None)
-            if fixed is not None and model.body_jntnum[fixed]==0:
-                frame=np.eye(4)
-                frame[:3,:3]=data.xmat[fixed].reshape(3,3)
-                frame[:3,3]=data.xpos[fixed]
+            frame=fixed_fixture_frame(model,data,proposal.owner)
+            if frame is not None:
                 self.fixed[name]=frame
 
     def joint_target(self,skill):
@@ -356,11 +401,8 @@ def native_labels(skill,model,data,proposal,points,episode_goal=None):
             center=np.median(points[distance>=np.quantile(distance,.80)],axis=0)
         return dict(coordinate=np.clip(sign*q,0,np.max(np.abs(model.jnt_range[j]))),axis=axis,pivot=anchor,contact=center)
     if skill=="press_start":
-        geom=matching_geom(model,proposal.owner,"start_button")
-        if geom is None:
-            raise ValueError("No start button geometry for supervision")
-        location=data.geom_xpos[geom].copy()
-        return {"contact":location,"axis":-data.geom_xmat[geom].reshape(3,3)[:,2].copy()}
+        location,axis=microwave_button_pose(model,data,proposal.owner)
+        return {"contact":location,"axis":axis}
     return dict(contact=object_center(model,data,proposal.owner),goal_point=episode_goal)
 
 
