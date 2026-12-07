@@ -7,7 +7,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 import torch
 from .contracts import ACTION_SPACES, HORIZON, ACTION_WIDTH, SKILLS, compile_call
-from .network import Backbone, ROLES, SKILL_NAMES, reference_trajectory
+from .network import Backbone, ROLES, SKILL_NAMES, close_door_approach, reference_trajectory
 
 
 def checkpoint_has_trained_repair(checkpoint, path):
@@ -28,10 +28,15 @@ def checkpoint_has_trained_repair(checkpoint, path):
     )
 
 
-def placement_near_receptacle(item, receptacle, goal, tolerance):
+def placement_near_receptacle(item, receptacle, goal, tolerance, front=None):
     center=np.median(item.points,axis=0)
     if receptacle.proposal!="bowl:receptacle":
-        return np.linalg.norm(center-goal)<=tolerance
+        delta=center-goal
+        if front is None:
+            return np.linalg.norm(delta)<=tolerance
+        depth=delta@front
+        across=delta[:2]-depth*front[:2]
+        return -.08<=depth<=.115 and np.linalg.norm(across)<=.045 and abs(delta[2])<=.045
     # The bowl catch volume lies below the release waypoint. Verify the
     # settled object's position against the observed bowl instead.
     low,high=np.quantile(receptacle.points,[.05,.95],axis=0)
@@ -200,6 +205,10 @@ class Policy:
             grasp_lift=None
             grasp_observed=False
             rim_retry=0
+            rim_stall=0
+            prior_rim_pose=None
+            door_origin=None
+            door_stage=0
             previous_sources={}
             status,reason="timeout","block_budget"
             aligned_carry=False
@@ -276,6 +285,12 @@ class Policy:
                 previous_sources=sources
                 raw=table.get("coordinate")
                 use_estimated_stop=overrides is None or not overrides.has("termination")
+                placement_front=None
+                if inv.skill=="place_in_microwave":
+                    target=snapshot.parts[inv.bindings["receptacle"]].proposal
+                    fixture=getattr(backend,"fixed",{}).get(target.removesuffix(":receptacle")+":door")
+                    if fixture is not None:
+                        placement_front=-fixture[:3,1]
                 if use_estimated_stop and raw is not None and evidence is not None and abs(evidence-inv.target)<=inv.tolerance:
                     status,reason="completed","observed_coordinate"
                     break
@@ -293,7 +308,7 @@ class Policy:
                         released=grasp_observed and backend.last_gripper<0.
                     else:
                         released=np.abs(snapshot.proprio[-1,14:16]).sum()>.04
-                    near=placement_near_receptacle(item,receptacle,goal,inv.tolerance)
+                    near=placement_near_receptacle(item,receptacle,goal,inv.tolerance,placement_front)
                     placed_ticks=placed_ticks+1 if near and released else 0
                     if placed_ticks>=2:
                         status,reason="completed","placement_observed"
@@ -304,6 +319,9 @@ class Policy:
                         continue
                 if getattr(backend,"done",False):
                     status,reason="failed","environment_ended"
+                    break
+                if inconsistent>=2:
+                    status,reason="failed","execution_consistency"
                     break
                 if block==max_blocks:
                     break
@@ -330,12 +348,24 @@ class Policy:
                 if inv.skill=="place_in_microwave" and hasattr(backend,"last_gripper"):
                     item=snapshot.parts[inv.bindings["object"]]
                     tcp_world=snapshot.world_from_base[:3,:3]@snapshot.proprio[-1,7:10]+snapshot.world_from_base[:3,3]
-                    near=np.linalg.norm(item.points-tcp_world,axis=1).min()<.055
+                    grasp_radius=.075 if item.proposal=="bowl" else .055
+                    separation=np.linalg.norm(item.points-tcp_world,axis=1).min()
+                    near=separation<grasp_radius
                     holding=backend.last_gripper>0. and near
                     grasp_observed|=holding
-                    if (item.proposal=="bowl" and not aligned_carry and not holding
-                            and backend.last_gripper>0. and rim_retry<2):
-                        rim_retry+=1
+                    if item.proposal=="bowl" and not aligned_carry and not holding:
+                        wrist=snapshot.proprio[-1,10:14]
+                        stalled=(prior_rim_pose is not None and separation<.15
+                                 and np.linalg.norm(tcp_world-prior_rim_pose[0])<.006
+                                 and abs(wrist@prior_rim_pose[1])>.9997)
+                        rim_stall=rim_stall+1 if stalled else 0
+                        if rim_retry<2 and (backend.last_gripper>0. or rim_stall>=4):
+                            rim_retry+=1
+                            rim_stall=0
+                        prior_rim_pose=tcp_world,wrist.copy()
+                    else:
+                        rim_stall=0
+                        prior_rim_pose=None
                     if not holding:
                         grasp_lift=None
                     elif grasp_lift is None:
@@ -344,11 +374,29 @@ class Policy:
                     reference_options["holding"]=self.tensor([holding],torch.bool)
                     if grasp_lift is not None:
                         reference_options["lift_height"]=self.tensor([grasp_lift-base_height])
+                    if placement_front is not None and aligned_carry:
+                        base=snapshot.world_from_base
+                        reference_options["placement_front"]=self.tensor(placement_front@base[:3,:3])[None]
                     if rim_retry and not holding:
                         turn=-35. if rim_retry==1 else 35.
                         reference_options["rim_retry_angle"]=self.tensor([radians(turn)])
-                ref,planned=reference_trajectory(inv.skill,self.tensor([inv.target]),corrected,poses,binds,history,
-                                                 **reference_options)
+                ref=None
+                if inv.skill=="close_door":
+                    part=snapshot.parts[inv.bindings["part"]]
+                    fixed=getattr(backend,"fixed",{}).get(part.proposal)
+                    if fixed is not None:
+                        base=snapshot.world_from_base
+                        if door_origin is None:
+                            door_origin=base[:3,:3]@snapshot.proprio[-1,7:10]+base[:3,3]
+                        front=self.tensor((-fixed[:3,1])@base[:3,:3])[None]
+                        anchor=self.tensor((door_origin-base[:3,3])@base[:3,:3])[None]
+                        pose=poses[:,binds[0,ROLES.index("part")]]
+                        ref,door_stage=close_door_approach(corrected,pose,history,front,anchor,door_stage)
+                if ref is None:
+                    ref,planned=reference_trajectory(inv.skill,self.tensor([inv.target]),corrected,poses,binds,history,
+                                                     **reference_options)
+                else:
+                    planned=self.tensor([[0.]])
                 if delta:
                     pending=PendingRepair(float(raw[0][0,0]),float(corrected["coordinate"][0][0,0]),gain,float(planned[0,0]))
                 scripted=overrides is not None and overrides.has("action")
@@ -380,9 +428,6 @@ class Policy:
                     rms_deg=float(np.degrees(np.sqrt(np.mean(angular**2))))
                     trace[-1].update(tracking_rms_m=rms_m,tracking_rms_deg=rms_deg)
                     inconsistent=inconsistent+1 if rms_m>.03 or rms_deg>15. else 0
-                    if inconsistent>=2 and not backend.success:
-                        status,reason="failed","execution_consistency"
-                        break
                 else:
                     inconsistent=0
             progress.append(dict(invocation=asdict(inv),bindings=semantic_bindings,selected_bindings=selected_bindings,

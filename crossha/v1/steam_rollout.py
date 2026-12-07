@@ -96,6 +96,8 @@ class SteamOverrides:
             fixture=world.microwave
             point=world.door().handle if inv.skill=="close_door" else world.button()[0]
             backoff=.18 if inv.skill=="close_door" else .17
+            if inv.skill=="press_start":
+                lateral_travel=.23
         target,facing=world.parking(fixture,point)
         if backoff:
             target=target+backoff*world.front(fixture)[:2]

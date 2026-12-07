@@ -89,13 +89,23 @@ def loss_for(model,stage,b,skill,space):
         return error.mean()
     scripted=b.get("scripted_osc",torch.zeros(len(tokens),device=tokens.device,dtype=torch.bool))
     paired=b.get("reference_known",torch.zeros_like(scripted))
-    plan_weight=torch.where(scripted,1.,.5)[:,None].expand_as(mask)[mask]
+    plan_weight=torch.where(scripted,1.,.5)[:,None].expand_as(mask)
+    if paired.any():
+        teacher_ref=b["reference"][paired]
+        position=(ref[paired,:,:3]-teacher_ref[:,:,:3]).norm(dim=-1)/.035
+        rotation=(ref[paired,:,6:9]-teacher_ref[:,:,6:9]).norm(dim=-1)/.35
+        # A demonstrated command is weaker supervision for a geometrically
+        # different plan than for the exact reference it was paired with.
+        agreement=(.10+.90*torch.exp(-position.square()-rotation.square()))
+        plan_weight=plan_weight.clone()
+        plan_weight[paired]*=agreement
+    plan_weight=plan_weight[mask]
     total=(error*plan_weight).sum()
     weight=plan_weight.sum()
     if paired.any():
         teacher=model.actions(b["reference"][paired],body[paired],tokens[paired],b["bindings"][paired],skill,tcp[paired])
         teacher_mask=mask[paired]
-        teacher_weight=torch.where(scripted[paired],1.,.25)[:,None].expand_as(teacher_mask)[teacher_mask]
+        teacher_weight=torch.where(scripted[paired],2.,.5)[:,None].expand_as(teacher_mask)[teacher_mask]
         total=total+(native_action_error(teacher[teacher_mask],label[paired][teacher_mask])*teacher_weight).sum()
         weight=weight+teacher_weight.sum()
     return total/weight
@@ -155,7 +165,7 @@ def run(args):
         if expected!=actual:
             raise ValueError("The initial policy must use the same backbone, width, CA1 setting and action space")
     if space=="robocasa_normalized":
-        meta["action_objective"]="planned_and_paired"
+        meta["action_objective"]="matched_planned_and_paired"
         if args.epochs[tuple(STAGES).index("actions")]:
             meta["reference_sha256"]=hashlib.sha256(inspect.getsource(reference_trajectory).encode()).hexdigest()
     if getattr(args,"steam_order",False):

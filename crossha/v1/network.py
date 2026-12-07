@@ -190,8 +190,72 @@ def to_base(x, trans, *, direction=False):
     return value if direction else value+trans[:,:3,3]
 
 
+def wrist_delta(quaternion, direction, *, keep_roll=False):
+    orientation=F.normalize(quaternion,dim=-1)
+    xyz,scalar=orientation[:,:3],orientation[:,3:4]
+    up=direction.new_tensor([0.,0.,1.]).expand_as(direction)
+    x=direction.new_tensor([1.,0.,0.]).expand_as(direction)
+
+    def rotate(vector):
+        twice=2.*torch.cross(xyz,vector,dim=-1)
+        return vector+scalar*twice+torch.cross(xyz,twice,dim=-1)
+
+    current_z=rotate(up)
+    current_x=rotate(x)
+    goal_z=F.normalize(direction,dim=-1)
+    cross=torch.cross(current_z,goal_z,dim=-1)
+    sine=cross.norm(dim=-1,keepdim=True)
+    dot=(current_z*goal_z).sum(-1,keepdim=True)
+    bend=torch.atan2(sine,dot)
+    bend_axis=torch.where((dot<0.) & (sine<1e-6),current_x,
+                          F.normalize(cross,dim=-1))
+    bend_rotation=bend_axis*bend.clamp_max(.4)
+    if keep_roll:
+        return bend_rotation,bend<.16
+    lateral=up-(up*goal_z).sum(-1,keepdim=True)*goal_z
+    lateral=torch.where((current_x*lateral).sum(-1,keepdim=True)>=0.,lateral,-lateral)
+    projected=current_x-(current_x*goal_z).sum(-1,keepdim=True)*goal_z
+    roll=torch.atan2((torch.cross(projected,lateral,dim=-1)*goal_z).sum(-1,keepdim=True),
+                     (projected*lateral).sum(-1,keepdim=True))
+    rotation=torch.where(bend>.09,bend_rotation,goal_z*roll.clamp(-.4,.4))
+    return rotation,(bend<.16)&(roll.abs()<.18)
+
+
+def close_door_approach(fields, pose, history, front, anchor, stage):
+    tcp=history[:,-1,7:10]
+    handle=to_base(fields["contact"][0],pose)
+    pivot=to_base(fields["pivot"][0],pose)
+    axis=to_base(fields["axis"][0],pose,direction=True)
+    up=tcp.new_tensor([0.,0.,1.])
+    clear=anchor+(((handle-anchor)*front).sum(-1,keepdim=True)+.095).clamp_min(0.)*front
+    clear=torch.cat((clear[:,:2],torch.maximum(clear[:,2:3],pivot[:,2:3]-.08)),dim=-1)
+    radial=.72*(handle-pivot)-.06*up
+    tangent=-F.normalize(torch.cross(axis,radial,dim=-1),dim=-1)
+    before=pivot+radial-.065*tangent
+    around=clear+((before-clear)*tangent).sum(-1,keepdim=True)*tangent
+    low=pivot[:,2:3]-.23
+    around=torch.cat((around[:,:2],low),dim=-1)
+    below=torch.cat((before[:,:2],low),dim=-1)
+    waypoints=(clear,around,below,before)
+    tolerance=(.044,.034,.039,.040)
+    while stage<len(waypoints):
+        direction=-front if stage==0 else .70*tangent-.72*front
+        rotation,_=wrist_delta(history[:,-1,10:14],direction)
+        delta=waypoints[stage]-tcp
+        distance=delta.norm(dim=-1,keepdim=True)
+        if bool(distance<=tolerance[stage]):
+            stage+=1
+            continue
+        delta=delta*(.09/distance.clamp_min(.09))
+        t=torch.linspace(1/HORIZON,1,HORIZON,device=tcp.device,dtype=tcp.dtype)[None,:,None]
+        path=tcp[:,None]+t*delta[:,None]
+        grip=tcp.new_full((1,HORIZON,1),-1.)
+        return torch.cat((path,path-tcp[:,None],rotation[:,None]*t,grip),dim=-1),stage
+    return None,stage
+
+
 def reference_trajectory(skill, invocation_target, fields, poses, bindings, history, *, holding=None, lift_height=None,
-                         rim_retry_angle=None):
+                         rim_retry_angle=None, placement_front=None):
     spec=SKILLS[skill]
     tcp=history[:,-1,7:10]
     batch=torch.arange(len(tcp),device=tcp.device)
@@ -214,6 +278,9 @@ def reference_trajectory(skill, invocation_target, fields, poses, bindings, hist
         desired=remaining.clamp(-limit,limit)
         v=physical["axis"]
         if "pivot" in physical:
+            if skill=="close_door":
+                up=p.new_tensor([0.,0.,1.])
+                p=physical["pivot"]+.72*(p-physical["pivot"])-.06*up
             radial=p-physical["pivot"]
             rotation=v*desired
             theta=desired*t[:,:,0]
@@ -223,18 +290,31 @@ def reference_trajectory(skill, invocation_target, fields, poses, bindings, hist
             path=physical["pivot"][:,None]+along+(r-along)*theta.cos().unsqueeze(-1)+torch.cross(vv.expand_as(r),r,dim=-1)*theta.sin().unsqueeze(-1)
         else:
             path=p[:,None]+t*(v*desired)[:,None]
-        near=(torch.linalg.vector_norm(p-tcp,dim=-1,keepdim=True)<.10).unsqueeze(1)
+        near_limit=.04 if skill=="close_door" else .10
+        distance=torch.linalg.vector_norm(p-tcp,dim=-1,keepdim=True)
+        near=(distance<near_limit).unsqueeze(1)
         # Interpolate from the current tool toward the contact before following the part.
-        path=torch.where(near,path,tcp[:,None]+t*(p-tcp)[:,None])
+        approach=p-tcp
+        if skill=="close_door":
+            path=path+(1.-t)*(tcp-p)[:,None]
+            approach=approach*(.09/distance.clamp_min(.09))
+            rotation=torch.where(near[:,0],rotation,0.)
+        path=torch.where(near,path,tcp[:,None]+t*approach[:,None])
         grip=(near[:,0].float()*2-1) if skill!="close_door" else grip-1
     elif skill=="press_start":
-        end=p+physical["axis"]*scale
-        approach=p-.03*physical["axis"]
-        near=(torch.linalg.vector_norm(approach-tcp,dim=-1,keepdim=True)<.025)
+        axis=physical["axis"]
+        up=p.new_tensor([0.,0.,1.])
+        rotation,aligned=wrist_delta(history[:,-1,10:14],axis+.30*up)
+        contact=p+.015*up
+        end=contact+(scale+.011)*axis
+        approach=contact-torch.where(aligned,.035,.082)*axis
+        depth=((tcp-contact)*axis).sum(-1,keepdim=True)
+        lateral=(tcp-contact)-depth*axis
+        near=(depth>-.050)&(lateral.norm(dim=-1,keepdim=True)<.035)&aligned
         delta=torch.where(near,end,approach)-tcp
         delta=delta*(.09/delta.norm(dim=-1,keepdim=True).clamp_min(.09))
         path=tcp[:,None]+t*delta[:,None]
-        grip=grip-1
+        grip=grip+1
     else:
         closed=(history[:,-1,14:16].abs().sum(-1,keepdim=True)<.035 if holding is None
                 else holding.reshape(-1,1))
@@ -244,8 +324,8 @@ def reference_trajectory(skill, invocation_target, fields, poses, bindings, hist
         if holding is not None:
             offset=tcp-item
             goal=goal+torch.where(closed,offset,0.)
-        # For a rim contact, close the jaws across the radial direction.
-        # Either sign of the jaw axis gives the same pinch.
+        # Approach the rim with a top-down wrist and the jaw axis pointing
+        # toward the outside edge of the bowl.
         radial=p[:,:2]-item[:,:2]
         rim=radial.norm(dim=-1,keepdim=True)>.035
         if rim_retry_angle is not None:
@@ -254,11 +334,9 @@ def reference_trajectory(skill, invocation_target, fields, poses, bindings, hist
                               radial[:,:1]*turn.sin()+radial[:,1:2]*turn.cos()),dim=-1)
             p=torch.cat((item[:,:2]+radial,p[:,2:3]+.005),dim=-1)
         orientation=F.normalize(history[:,-1,10:14],dim=-1)
-        x,y,z,w=orientation.unbind(-1)
-        jaw=torch.stack((1.-2.*(y*y+z*z),2.*(x*y+w*z)),-1)
-        dot=(jaw*radial).sum(-1,keepdim=True)
-        radial=torch.where(dot>=0.,radial,-radial)
-        yaw=torch.atan2(radial[:,1:2],radial[:,:1])
+        # PandaOmron reports the hand body quaternion. The OSC site's jaw
+        # axis is the hand's -Y axis, so offset the target yaw by -90°.
+        yaw=torch.atan2(radial[:,1:2],radial[:,:1])-math.pi/2.
         # A top-down wrist with this jaw yaw is a half-turn about a
         # horizontal axis. Compose its quaternion with the current inverse.
         desired_axis=torch.cat(((yaw/2.).cos(),(yaw/2.).sin(),torch.zeros_like(yaw)),-1)
@@ -273,26 +351,47 @@ def reference_trajectory(skill, invocation_target, fields, poses, bindings, hist
         horizontal=(tcp[:,:2]-p[:,:2]).norm(dim=-1,keepdim=True)
         aligned=(angle<.12) | ~active
         rim_xy_tolerance=torch.where(tcp[:,2:3]<pregrasp[:,2:3]-.03,.025,.012)
-        approach=torch.where((horizontal<torch.where(rim,rim_xy_tolerance,.035)) & aligned,p,pregrasp)
+        error=p-tcp
+        fine=rim & aligned & (error.norm(dim=-1,keepdim=True)<.035)
+        touchdown=p+torch.where(fine,.5*error,0.)
+        approach=torch.where((horizontal<torch.where(rim,rim_xy_tolerance,.035)) & aligned,touchdown,pregrasp)
         if rim_retry_angle is not None:
             clear=(tcp[:,2:3]<p[:,2:3]+.07) & (horizontal>.035)
             retreat=torch.cat((tcp[:,:2],pregrasp[:,2:3]),dim=-1)
             approach=torch.where(clear,retreat,approach)
-        tool_near=((tcp-p).norm(dim=-1,keepdim=True)<torch.where(rim,.012,.025)) & aligned
+        tool_near=((tcp-p).norm(dim=-1,keepdim=True)<torch.where(rim,.006,.025)) & aligned
         over_goal=(tcp[:,:2]-goal[:,:2]).norm(dim=-1,keepdim=True)<.045
         min_height=p[:,2:3]+.08 if lift_height is None else lift_height.reshape(-1,1)
         clearance=torch.maximum(torch.maximum(tcp[:,2:3],goal[:,2:3]+.07),min_height)
         transfer=torch.cat((goal[:,:2],clearance),-1)
         lift=torch.cat((tcp[:,:2],clearance),-1)
         carry=torch.where(over_goal,goal,torch.where(tcp[:,2:3]>=clearance-.015,transfer,lift))
+        tray_release=torch.zeros_like(closed)
+        if placement_front is not None:
+            separation=tcp-goal
+            depth=(separation*placement_front).sum(-1,keepdim=True)
+            across=separation-depth*placement_front-separation[:,2:3]*vertical
+            lateral=across.norm(dim=-1,keepdim=True)
+            in_corridor=(lateral<.042)&(separation[:,2:3].abs()<.085)
+            staged=goal+.32*placement_front+.055*vertical
+            inserting=goal+.035*vertical
+            retreat=tcp+(.26-depth).clamp_min(0.)*placement_front
+            outside=torch.where(depth<.18,retreat,staged)
+            carry=torch.where(in_corridor,torch.where(depth>.025,inserting,goal),outside)
+            lean,_=wrist_delta(history[:,-1,10:14],-vertical-.61*placement_front,keep_roll=True)
+            rotation=torch.where(closed,lean,rotation)
+            # Leave room for the bowl to move as it settles after release.
+            tray_release=closed&(depth>-.08)&(depth<.090)&(lateral<.042)&(separation[:,2:3].abs()<.025)
         if lift_height is not None:
             carry=torch.where(tcp[:,2:3]<min_height-.012,lift,carry)
         end=torch.where(closed,carry,approach)
+        end=torch.where(tray_release,tcp,end)
+        rotation=torch.where(tray_release,0.,rotation)
         # A 16-step chunk can approach a distant waypoint over several
         # observations. Its endpoint must stay within the tracking envelope.
         delta=end-tcp
         delta=delta*(.09/delta.norm(dim=-1,keepdim=True).clamp_min(.09))
         path=tcp[:,None]+t*delta[:,None]
-        release=(tcp-goal).norm(dim=-1,keepdim=True)<.022
+        release=((tcp-goal).norm(dim=-1,keepdim=True)<.022)|tray_release
         grip=torch.where((closed & ~release) | (~closed & tool_near),grip+1,grip-1)
     return torch.cat((path,path-tcp[:,None],rotation[:,None]*t,grip[:,None].expand(-1,HORIZON,-1)),-1),desired
