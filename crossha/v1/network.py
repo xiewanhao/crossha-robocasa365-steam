@@ -255,7 +255,7 @@ def close_door_approach(fields, pose, history, front, anchor, stage):
 
 
 def reference_trajectory(skill, invocation_target, fields, poses, bindings, history, *, holding=None, lift_height=None,
-                         rim_retry_angle=None, placement_front=None):
+                         rim_grasp=None, rim_retry_angle=None, placement_front=None):
     spec=SKILLS[skill]
     tcp=history[:,-1,7:10]
     batch=torch.arange(len(tcp),device=tcp.device)
@@ -327,7 +327,8 @@ def reference_trajectory(skill, invocation_target, fields, poses, bindings, hist
         # Approach the rim with a top-down wrist and the jaw axis pointing
         # toward the outside edge of the bowl.
         radial=p[:,:2]-item[:,:2]
-        rim=radial.norm(dim=-1,keepdim=True)>.035
+        rim=(radial.norm(dim=-1,keepdim=True)>.035 if rim_grasp is None
+             else torch.full_like(radial[:,:1],rim_grasp,dtype=torch.bool))
         if rim_retry_angle is not None:
             turn=rim_retry_angle.reshape(-1,1)
             radial=torch.cat((radial[:,:1]*turn.cos()-radial[:,1:2]*turn.sin(),

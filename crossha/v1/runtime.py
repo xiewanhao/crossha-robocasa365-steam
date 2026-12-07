@@ -347,6 +347,8 @@ class Policy:
                 reference_options={}
                 if inv.skill=="place_in_microwave" and hasattr(backend,"last_gripper"):
                     item=snapshot.parts[inv.bindings["object"]]
+                    if item.proposal in ("bowl","vegetable"):
+                        reference_options["rim_grasp"]=item.proposal=="bowl"
                     tcp_world=snapshot.world_from_base[:3,:3]@snapshot.proprio[-1,7:10]+snapshot.world_from_base[:3,3]
                     grasp_radius=.075 if item.proposal=="bowl" else .055
                     separation=np.linalg.norm(item.points-tcp_world,axis=1).min()
